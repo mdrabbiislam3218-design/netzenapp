@@ -1,0 +1,40 @@
+name: Create upload key (run once)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  key:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Generate the key
+        run: |
+          PASS=$(openssl rand -hex 16)
+          keytool -genkeypair -storetype PKCS12 -keystore upload.jks -alias upload \
+            -keyalg RSA -keysize 2048 -validity 10000 \
+            -storepass "$PASS" -keypass "$PASS" \
+            -dname "CN=NetZen Pay, OU=App, O=NetZen, C=BD" > /dev/null 2>&1
+          {
+            echo "Add these four items in GitHub: Settings > Secrets and variables > Actions > New repository secret"
+            echo
+            echo "KEYSTORE_PASSWORD = $PASS"
+            echo "KEY_PASSWORD      = $PASS"
+            echo "KEY_ALIAS         = upload"
+            echo
+            echo "KEYSTORE_BASE64   = (the whole text inside keystore-base64.txt)"
+            echo
+            echo "KEEP upload.jks and this file somewhere safe (not only on GitHub). You need the same key for every update."
+          } > secrets-to-add.txt
+          base64 -w 0 upload.jks > keystore-base64.txt
+          mkdir out && mv upload.jks secrets-to-add.txt keystore-base64.txt out/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: KEEP-SAFE-upload-key
+          path: out/
+          retention-days: 2
