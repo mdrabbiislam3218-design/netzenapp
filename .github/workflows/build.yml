@@ -1,0 +1,134 @@
+name: Build app from ZIP
+
+on:
+  workflow_dispatch:
+    inputs:
+      app_id:
+        description: 'App ID (unique; cannot be changed after the first Play Store upload)'
+        required: true
+        default: 'com.netzenpay.merchant'
+      app_name:
+        description: 'App name shown under the icon'
+        required: true
+        default: 'NetZen Pay'
+      site_url:
+        description: 'Your website address (with https:// and a final slash)'
+        required: true
+        default: 'https://paymant.netzenubscription.shop/'
+      make_key:
+        description: 'Tick ONLY to create the signing key (do this once, before the first build)'
+        type: boolean
+        default: false
+
+jobs:
+  key:
+    if: ${{ inputs.make_key }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Generate the key
+        run: |
+          PASS=$(openssl rand -hex 16)
+          keytool -genkeypair -storetype PKCS12 -keystore upload.jks -alias upload \
+            -keyalg RSA -keysize 2048 -validity 10000 \
+            -storepass "$PASS" -keypass "$PASS" \
+            -dname "CN=NetZen Pay, OU=App, O=NetZen, C=BD" > /dev/null 2>&1
+          {
+            echo "Add these four items in GitHub: Settings > Secrets and variables > Actions > New repository secret"
+            echo
+            echo "KEYSTORE_PASSWORD = $PASS"
+            echo "KEY_PASSWORD      = $PASS"
+            echo "KEY_ALIAS         = upload"
+            echo "KEYSTORE_BASE64   = (the whole text inside keystore-base64.txt)"
+            echo
+            echo "KEEP upload.jks and this file somewhere safe. You need the same key for every update."
+          } > secrets-to-add.txt
+          base64 -w 0 upload.jks > keystore-base64.txt
+          mkdir out && mv upload.jks secrets-to-add.txt keystore-base64.txt out/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: KEEP-SAFE-upload-key
+          path: out/
+          retention-days: 2
+
+  build:
+    if: ${{ !inputs.make_key }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+      GSJ: ${{ secrets.GOOGLE_SERVICES_JSON }}
+      APP_ID: ${{ inputs.app_id }}
+      APP_NAME: ${{ inputs.app_name }}
+      SITE_URL: ${{ inputs.site_url }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Unzip the app project
+        run: |
+          ZIP=$(ls *.zip | head -n 1)
+          echo "Using $ZIP"
+          mkdir app-src
+          unzip -q "$ZIP" -d app-src
+          ls app-src
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.13'
+
+      - name: Firebase config (push notifications)
+        run: |
+          if [ -n "$GSJ" ]; then
+            printf '%s' "$GSJ" > app-src/app/google-services.json
+            echo "Push notifications: ON"
+          else
+            echo "No GOOGLE_SERVICES_JSON secret: building without push notifications"
+          fi
+
+      - name: Signing key
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/upload.jks"
+            echo "KEYSTORE_PATH=$RUNNER_TEMP/upload.jks" >> "$GITHUB_ENV"
+            echo "KEYSTORE_PASSWORD=${{ secrets.KEYSTORE_PASSWORD }}" >> "$GITHUB_ENV"
+            echo "KEY_ALIAS=${{ secrets.KEY_ALIAS }}" >> "$GITHUB_ENV"
+            echo "KEY_PASSWORD=${{ secrets.KEY_PASSWORD }}" >> "$GITHUB_ENV"
+            echo "SIGNED=yes" >> "$GITHUB_ENV"
+          else
+            echo "SIGNED=no" >> "$GITHUB_ENV"
+            echo "No signing key yet: building the test APK only"
+          fi
+
+      - name: Build test APK
+        working-directory: app-src
+        run: gradle assembleDebug "-PAPP_ID=$APP_ID" "-PAPP_NAME=$APP_NAME" "-PSITE_URL=$SITE_URL" "-PVERSION_CODE=${{ github.run_number }}"
+
+      - name: Build signed release
+        if: env.SIGNED == 'yes'
+        working-directory: app-src
+        run: gradle bundleRelease assembleRelease "-PAPP_ID=$APP_ID" "-PAPP_NAME=$APP_NAME" "-PSITE_URL=$SITE_URL" "-PVERSION_CODE=${{ github.run_number }}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: test-apk
+          path: app-src/app/build/outputs/apk/debug/*.apk
+
+      - uses: actions/upload-artifact@v4
+        if: env.SIGNED == 'yes'
+        with:
+          name: playstore-aab
+          path: app-src/app/build/outputs/bundle/release/*.aab
+
+      - uses: actions/upload-artifact@v4
+        if: env.SIGNED == 'yes'
+        with:
+          name: release-apk
+          path: app-src/app/build/outputs/apk/release/*.apk
